@@ -8,7 +8,8 @@ find_package(rclcpp REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
-find_package(std_msgs REQUIRED) # Přidáno
+find_package(std_msgs REQUIRED) 
+find_package(geographic_msgs REQUIRED) 
 
 add_executable(arming_client 
   src/main.cpp 
@@ -26,7 +27,8 @@ ament_target_dependencies(arming_client
   mavros_msgs
   sensor_msgs
   geometry_msgs
-  std_msgs # Přidáno
+  std_msgs 
+  geographic_msgs 
 )
 
 install(TARGETS

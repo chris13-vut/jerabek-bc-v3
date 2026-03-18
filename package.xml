@@ -3,7 +3,7 @@
 <package format="3">
   <name>my_arming_client</name>
   <version>0.0.0</version>
-  <description>Profesionalni klient pro autonomni let dronu po GPS bodech.</description>
+  <description>Autonomni let dronu po GPS bodech.</description>
   <maintainer email="chris@todo.todo">chris</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,7 +13,9 @@
   <depend>mavros_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
-<depend>std_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>geographic_msgs</depend>
+
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 

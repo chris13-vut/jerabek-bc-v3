@@ -1,15 +1,10 @@
 #include "flight_node.hpp"
+#include <cmath>
+#include <algorithm>
 
 using namespace std::chrono_literals;
 
 FlightNode::FlightNode() : Node("global_flight_node") {
-    mission_ = std::make_unique<MissionManager>();
-    // Definice trasy
-    mission_->add_waypoint(49.22761148, 16.57039144);
-    mission_->add_waypoint(49.22786851, 16.57119060);
-    mission_->add_waypoint(49.22702478, 16.57182034);
-    mission_->add_waypoint(49.22676566, 16.57102436);
-
     auto sensor_qos = rclcpp::QoS(10).best_effort();
     
     gps_sub_ = this->create_subscription<sensor_msgs::msg::NavSatFix>(
@@ -24,101 +19,171 @@ FlightNode::FlightNode() : Node("global_flight_node") {
         "/mavros/global_position/rel_alt", sensor_qos,
         std::bind(&FlightNode::alt_callback, this, std::placeholders::_1));
 
-    pos_pub_ = this->create_publisher<mavros_msgs::msg::GlobalPositionTarget>(
-        "/mavros/setpoint_raw/global", 10);
+    camera_sub_ = this->create_subscription<geometry_msgs::msg::Point>(
+        "/camera/target", 10,
+        std::bind(&FlightNode::camera_callback, this, std::placeholders::_1));
 
-    timer_ = this->create_wall_timer(500ms, std::bind(&FlightNode::timer_callback, this));
+    pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/mavros/local_position/pose", sensor_qos,
+        std::bind(&FlightNode::pose_callback, this, std::placeholders::_1));
+
+    vel_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>(
+        "/mavros/setpoint_velocity/cmd_vel", 10);
+
+    global_pos_pub_ = this->create_publisher<geographic_msgs::msg::GeoPoseStamped>(
+        "/mavros/setpoint_position/global", 10);
+
+    timer_ = this->create_wall_timer(100ms, std::bind(&FlightNode::timer_callback, this));
+    
+    last_camera_msg_time_ = this->now();
+    last_target_time_ = this->now();
 }
 
-void FlightNode::gps_callback(const sensor_msgs::msg::NavSatFix::SharedPtr msg) {
+void FlightNode::gps_callback(const sensor_msgs::msg::NavSatFix::SharedPtr msg) { 
+    gps_ready_ = true; 
     c_lat_ = msg->latitude;
     c_lon_ = msg->longitude;
-    gps_ready_ = true;
+    c_alt_ = msg->altitude; 
+}
 
-    // Pokud ještě nemáme uložen start, ulož ho jako Home
-    if (!home_set_) {
-        home_lat_ = msg->latitude;
-        home_lon_ = msg->longitude;
-        home_set_ = true;
-        RCLCPP_INFO(this->get_logger(), "Domovská pozice uložena: %.8f, %.8f", home_lat_, home_lon_);
-    }
+void FlightNode::pose_callback(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+    double qx = msg->pose.orientation.x; double qy = msg->pose.orientation.y;
+    double qz = msg->pose.orientation.z; double qw = msg->pose.orientation.w;
+    current_yaw_ = std::atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz));
+}
+
+void FlightNode::camera_callback(const geometry_msgs::msg::Point::SharedPtr msg) {
+    last_camera_msg_time_ = this->now();
+    target_angle_ = msg->x;
+    target_distance_ = msg->y;
+    target_detected_ = (msg->z > 0.5);
 }
 
 void FlightNode::timer_callback() {
-    if (!gps_ready_ || !home_set_) return;
+    if (!gps_ready_) return;
 
     if (current_state_.mode != "GUIDED") {
-        drone_->set_mode("GUIDED");
-        return;
+        drone_->set_mode("GUIDED"); return;
     } 
     if (!current_state_.armed) {
-        drone_->arm(true);
-        return;
+        drone_->arm(true); return;
     }
 
-    static bool takeoff_initiated = false;
-    static bool navigation_active = false;
-    static bool returning_home = false;
-
-    if (!takeoff_initiated) {
-        drone_->takeoff(15.0);
-        takeoff_initiated = true;
-        return;
+    if ((this->now() - last_camera_msg_time_).seconds() > 1.0) {
+        target_detected_ = false;
     }
 
-    if (!navigation_active) {
-        if (c_rel_alt_ > 10.0) {
-            navigation_active = true;
-            RCLCPP_INFO(this->get_logger(), "Start navigace.");
-        } else return;
-    }
-
-    // LOGIKA KONCE MISE S NÁVRATEM
-    if (mission_->is_mission_finished()) {
-        if (!returning_home) {
-            RCLCPP_INFO(this->get_logger(), "Trasa proletěna. Vracím se na místo vzletu.");
-            returning_home = true;
-        }
-
-        // Pokud jsme už blízko místa vzletu (home), přistaneme
-        double dist_to_home = mission_->calculate_distance(c_lat_, c_lon_, home_lat_, home_lon_);
-        if (dist_to_home < 3.0) {
-            RCLCPP_INFO(this->get_logger(), "Dron je nad místem vzletu. Přistávám.");
-            drone_->land();
-            timer_->cancel();
+    // --- STAV 0: VZLET A GENEROVÁNÍ TRASY ---
+    if (flight_state_ == 0) {
+        static bool takeoff_initiated = false;
+        if (!takeoff_initiated) {
+            drone_->takeoff(15.0);
+            takeoff_initiated = true;
             return;
         }
-
-        // Cíl je nyní místo vzletu
-        mavros_msgs::msg::GlobalPositionTarget msg;
-        msg.header.stamp = this->now();
-        msg.coordinate_frame = mavros_msgs::msg::GlobalPositionTarget::FRAME_GLOBAL_REL_ALT;
-        msg.type_mask = 0xFFF8; 
-        msg.latitude = home_lat_;
-        msg.longitude = home_lon_;
-        msg.altitude = 15.0;
-        pos_pub_->publish(msg);
+        if (c_rel_alt_ > 10.0) {
+            flight_state_ = 1; 
+            target_altitude_amsl_ = c_alt_; 
+            
+            double wp_offset = 0.0018; // Okruh cca 200x200 metru
+            mission_manager_.add_waypoint(c_lat_ + wp_offset, c_lon_);
+            mission_manager_.add_waypoint(c_lat_ + wp_offset, c_lon_ + wp_offset);
+            mission_manager_.add_waypoint(c_lat_, c_lon_ + wp_offset);
+            mission_manager_.add_waypoint(c_lat_, c_lon_);
+            
+            RCLCPP_INFO(this->get_logger(), "Vzlet dokoncen. Zacinam hlidkovat v okruhu 200x200 metru.");
+        }
         return;
     }
 
-    // Navigace po waypointech
-    if (mission_->is_at_destination(c_lat_, c_lon_, 3.0)) {
-        RCLCPP_INFO(this->get_logger(), "Bod dosažen.");
-        mission_->next_waypoint();
+    // --- LOGIKA PŘEPÍNÁNÍ STAVŮ ---
+    if (target_detected_) {
+        if (flight_state_ != 2) RCLCPP_INFO(this->get_logger(), "!!! CIL DETEKOVAN: Prerusuji let po WP a jdu sledovat !!!");
+        flight_state_ = 2; 
+        last_target_time_ = this->now();
+    } else if (flight_state_ == 2) {
+        RCLCPP_INFO(this->get_logger(), "!!! CIL ZTRACEN: Cekam na miste 10 sekund !!!");
+        flight_state_ = 3; 
     }
 
-    auto target = mission_->get_current_target();
-    mavros_msgs::msg::GlobalPositionTarget msg;
-    msg.header.stamp = this->now();
-    msg.coordinate_frame = mavros_msgs::msg::GlobalPositionTarget::FRAME_GLOBAL_REL_ALT;
-    msg.type_mask = 0xFFF8; 
-    msg.latitude = target.lat;
-    msg.longitude = target.lon;
-    msg.altitude = 15.0;
-    pos_pub_->publish(msg);
+    if (flight_state_ == 3) {
+        double elapsed = (this->now() - last_target_time_).seconds();
+        if (elapsed >= 10.0) {
+            RCLCPP_INFO(this->get_logger(), "10s uplynulo. Vracim se k WP misi.");
+            flight_state_ = 1; 
+        }
+    }
+
+    // --- VÝKONNÁ ČÁST ---
+    if (flight_state_ == 2) { 
+        // Sledování člověka
+        geometry_msgs::msg::TwistStamped vel_msg;
+        vel_msg.header.stamp = this->now();
+        vel_msg.header.frame_id = "map"; 
+
+        vel_msg.twist.angular.z = -target_angle_ * yaw_p_gain_; 
+        double distance_error = target_distance_ - desired_distance_;
+        double forward_speed = std::clamp(distance_error * forward_p_gain_, -max_forward_speed_, max_forward_speed_);
+        
+        vel_msg.twist.linear.x = forward_speed * std::cos(current_yaw_);
+        vel_msg.twist.linear.y = forward_speed * std::sin(current_yaw_);
+        
+        vel_pub_->publish(vel_msg);
+
+    } else if (flight_state_ == 1) {
+        // Let po Waypointech
+        if (!mission_manager_.is_mission_finished()) {
+            Waypoint wp = mission_manager_.get_current_target();
+            size_t current_wp_num = mission_manager_.get_current_index() + 1;
+            size_t total_wps = mission_manager_.get_total_waypoints();
+            
+            if (mission_manager_.is_at_destination(c_lat_, c_lon_, 2.0)) {
+                RCLCPP_INFO(this->get_logger(), "WP %zu dosazen! Letim na dalsi.", current_wp_num);
+                mission_manager_.next_waypoint();
+            } else {
+                geographic_msgs::msg::GeoPoseStamped pos_msg;
+                pos_msg.header.stamp = this->now();
+                pos_msg.header.frame_id = "map";
+                
+                pos_msg.pose.position.latitude = wp.lat;
+                pos_msg.pose.position.longitude = wp.lon;
+                pos_msg.pose.position.altitude = target_altitude_amsl_;
+                
+              
+double bearing = mission_manager_.calculate_bearing(c_lat_, c_lon_, wp.lat, wp.lon);
+
+// KOREKCE O 90 STUPŇŮ: Převod z kompasu (Sever=0) na ROS ENU (Východ=0)
+double corrected_bearing = (M_PI / 2.0) - bearing; 
+
+pos_msg.pose.orientation.x = 0.0;
+pos_msg.pose.orientation.y = 0.0;
+pos_msg.pose.orientation.z = std::sin(corrected_bearing / 2.0);
+pos_msg.pose.orientation.w = std::cos(corrected_bearing / 2.0);
+
+                global_pos_pub_->publish(pos_msg);
+
+                double dist = mission_manager_.calculate_distance(c_lat_, c_lon_, wp.lat, wp.lon);
+                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                                     "Hlidkuji - Letim na WP %zu/%zu, zbyva: %.1f metru", 
+                                     current_wp_num, total_wps, dist);
+            }
+        } else {
+            RCLCPP_INFO(this->get_logger(), "--- Okruh 200x200m dokoncen! Zacinam hlidkovat znova od 1. bodu. ---");
+            mission_manager_.reset();
+        }
+    } else if (flight_state_ == 3) {
+        // Čekání po ztrátě cíle
+        geometry_msgs::msg::TwistStamped vel_msg;
+        vel_msg.header.stamp = this->now();
+        vel_msg.twist.linear.x = 0; vel_msg.twist.linear.y = 0; vel_msg.twist.angular.z = 0;
+        vel_pub_->publish(vel_msg);
+        
+        double elapsed = (this->now() - last_target_time_).seconds();
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                             "Cekam, do navratu k WP zbyva: %.0fs", 10.0 - elapsed);
+    }
 }
 
-// Zbytek funkcí 
 void FlightNode::init() { drone_ = std::make_shared<DroneInterface>(shared_from_this()); }
 void FlightNode::state_callback(const mavros_msgs::msg::State::SharedPtr msg) { current_state_ = *msg; }
 void FlightNode::alt_callback(const std_msgs::msg::Float64::SharedPtr msg) { c_rel_alt_ = msg->data; }
